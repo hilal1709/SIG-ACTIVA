@@ -5159,7 +5159,7 @@ export default function MonitoringAccrualPage() {
                         const items = groupItems.filter(matchesCostCenter);
                         const scope = `cc:${kdAkunBiaya}`;
                         const hasMultiple = groupItems.length > 1;
-                        undefined
+                        const isExpanded = expandedCostCenterGroups.has(kdAkunBiaya);
                         const totalGroupAmount = items.reduce((sum, item) => sum + item.amount, 0);
 
                         return (
