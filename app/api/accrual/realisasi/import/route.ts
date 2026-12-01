@@ -29,19 +29,20 @@ function parseSpreadsheetML(xmlText: string): any[][] {
     
     // Extract all Cell elements in this row
     // Handle both <Cell>...</Cell> and self-closing <Cell/>
-    const cellRegex = /<Cell([^>]*)>([\s\S]*?)<\/Cell>/g;
+    const cellRegex = /<Cell\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Cell>)/g;
     let cellMatch;
     let currentIndex = 0;
     
     while ((cellMatch = cellRegex.exec(rowContent)) !== null) {
       const cellAttributes = cellMatch[1];
-      const cellContent = cellMatch[2];
+      const cellContent = cellMatch[2] || '';
       
       // Check for ss:Index attribute (can be ss:Index="22" or Index="22")
       const indexMatch = cellAttributes.match(/ss:Index="(\d+)"/) || 
                          cellAttributes.match(/Index="(\d+)"/);
       if (indexMatch) {
         const targetIndex = parseInt(indexMatch[1], 10) - 1;
+        if (targetIndex >= MAX_XML_CELLS) throw new Error('Index kolom XML terlalu besar');
         while (currentIndex < targetIndex) {
           row.push('');
           currentIndex++;
@@ -101,6 +102,56 @@ function parseExcelFile(buffer: ArrayBuffer): any[][] {
   return rows;
 }
 
+// Resolve SAP headers once per upload; never infer a financial field by position.
+const SAP_HEADERS = {
+  companyCode: 'Company Code',
+  poNumber: 'Purchasing Document',
+  costElement: 'Cost Element',
+  amount: 'Value in Obj. Crcy',
+  costCenter: 'Cost Center',
+  headerText: 'Document Header Text',
+  lineText: 'Text',
+  partnerOrder: 'Partner order no.',
+  postingDate: 'Posting Date',
+  coAreaAmount: 'Val/COArea Crcy',
+  material: 'Material',
+  materialDesc: 'Material Description',
+  documentNumber: 'Document Number',
+} as const;
+type SapField = keyof typeof SAP_HEADERS;
+
+function normalizeHeader(value: unknown): string {
+  return String(value ?? '').replace(/^\uFEFF/, '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/\./g, '');
+}
+
+function resolveSapHeaders(header: unknown[], globalImport: boolean) {
+  const columns: Partial<Record<SapField, number>> = {};
+  const duplicates: string[] = [];
+  for (const [field, label] of Object.entries(SAP_HEADERS) as [SapField, string][]) {
+    const normalized = normalizeHeader(label);
+    const matches = header.flatMap((value, index) => normalizeHeader(value) === normalized ? [index] : []);
+    if (matches.length > 1) duplicates.push(label);
+    else if (matches.length === 1) columns[field] = matches[0];
+  }
+  const missing: string[] = [];
+  if (columns.amount === undefined) missing.push(SAP_HEADERS.amount);
+  if (columns.postingDate === undefined) missing.push(SAP_HEADERS.postingDate);
+  if (globalImport && columns.poNumber === undefined && columns.partnerOrder === undefined) {
+    missing.push('Purchasing Document atau Partner order no.');
+  }
+  return { columns, missing, duplicates };
+}
+
+function sapValue(row: unknown[], columns: Partial<Record<SapField, number>>, field: SapField): string {
+  const index = columns[field];
+  return index === undefined ? '' : String(row[index] ?? '').trim();
+}
+
+function isSapTotalRow(row: unknown[], columns: Partial<Record<SapField, number>>): boolean {
+  return row.every((value, index) =>
+    index === columns.amount || index === columns.coAreaAmount || !String(value ?? '').trim());
+}
+
 function bulanKeyFromDate(d: Date) {
   const bulanNames = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   return `${bulanNames[d.getMonth()]} ${d.getFullYear()}`;
@@ -108,6 +159,7 @@ function bulanKeyFromDate(d: Date) {
 
 async function findAccrualAndPeriode(params: {
   poNumber: string;
+  partnerOrder?: string;
   companyCode?: string;
   costCenter?: string;
   headerText?: string;
@@ -116,9 +168,41 @@ async function findAccrualAndPeriode(params: {
   | { accrualId: number; accrualNoPo: string | null; periodeId: number; periodeBulan: string }
   | { error: string }
 > {
-  const { poNumber, companyCode, costCenter, headerText, postingDate } = params;
+  const { poNumber, partnerOrder, companyCode, costCenter, headerText, postingDate } = params;
   const expectedBulan = bulanKeyFromDate(postingDate);
   const postingYear = postingDate.getFullYear();
+
+  // A blank PO must match Assignment/Order (alokasi), never the generic text fallback.
+  if (!poNumber) {
+    if (!partnerOrder) return { error: 'Purchasing Document dan Partner order no. kosong' };
+    const periodFilter = { bulan: expectedBulan, tahun: postingYear };
+    const candidates = await prisma.accrual.findMany({
+      where: {
+        alokasi: partnerOrder,
+        ...(companyCode ? { companyCode } : {}),
+        periodes: { some: periodFilter },
+      },
+      select: {
+        id: true,
+        noPo: true,
+        periodes: { where: periodFilter, select: { id: true, bulan: true }, take: 2 },
+      },
+      take: 2,
+    });
+    if (candidates.length === 1 && candidates[0].periodes.length === 1) {
+      const candidate = candidates[0];
+      return {
+        accrualId: candidate.id,
+        accrualNoPo: candidate.noPo,
+        periodeId: candidate.periodes[0].id,
+        periodeBulan: candidate.periodes[0].bulan,
+      };
+    }
+    if (candidates.length > 1 || candidates.some(candidate => candidate.periodes.length > 1)) {
+      return { error: `Match Assignment/Order ambigu: ${partnerOrder} (periode ${expectedBulan}).` };
+    }
+    return { error: `Assignment/Order ${partnerOrder} tidak ditemukan untuk periode ${expectedBulan} (company code ${companyCode || '-'}).` };
+  }
 
   // 1) Primary match: by PO number
   if (poNumber) {
@@ -147,6 +231,11 @@ async function findAccrualAndPeriode(params: {
 
   // 2) Fallback: match by (companyCode + costCenter + headerText + periode bulan)
   // Tujuan: jika accrual tidak punya noPo di sistem, tapi XML punya PO, tetap bisa ketemu item accrual yang tepat.
+  // Optional headers may be absent in a custom layout. Do not broaden the
+  // legacy text match to arbitrary accruals when any of its keys is missing.
+  if (!companyCode || !costCenter || !headerText) {
+    return { error: `PO ${poNumber} tidak ditemukan untuk periode ${expectedBulan}; fallback memerlukan Company Code, Cost Center dan Document Header Text.` };
+  }
   const whereFallback: any = {
     periodes: {
       some: { bulan: expectedBulan, tahun: postingYear },
@@ -282,51 +371,42 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Column mapping based on XML structure:
-    // Column 0: Company Code
-    // Column 1: User Name
-    // Column 2: Ref Document Number
-    // Column 3: Purchasing Document (PO number) - untuk matching
-    // Column 4: Purchase order text
-    // Column 5: CO partner object name
-    // Column 6: Name of offsetting account
-    // Column 7: Cost element name
-    // Column 8: Cost Element
-    // Column 9: Value in Obj. Crcy (amount) - untuk realisasi
-    // Column 10: Cost Center
-    // Column 11: CO object name
-    // Column 12: Document Header Text
-    // Column 13: Text
-    // Column 14: Partner order no.
-    // Column 15: Posting Date - untuk menentukan periode
-    // Column 16: Val/COArea Crcy
-    // Column 17: Material
-    // Column 18: Material Description
-    // Column 19: Document Number
-    // Column 20: Period
-    // Column 21: Offsetting account type
+    const { columns, missing, duplicates } = resolveSapHeaders(rows[0], !targetPeriode);
+    if (missing.length || duplicates.length) {
+      const problems = [
+        ...(missing.length ? ['Header wajib tidak ditemukan: ' + missing.join(', ')] : []),
+        ...(duplicates.length ? ['Header duplikat: ' + duplicates.join(', ')] : []),
+      ];
+      return NextResponse.json({ error: problems.join('; '), missingHeaders: missing, duplicateHeaders: duplicates }, { status: 400 });
+    }
 
     const results: any[] = [];
     const errors: string[] = [];
     let successCount = 0;
     let errorCount = 0;
+    let skippedCount = 0;
 
     // Process each row
     for (let i = 0; i < dataRows.length; i++) {
       const row = dataRows[i];
+      // SAP ALV total/subtotal rows contain amounts only, regardless of column order.
+      if (isSapTotalRow(row, columns)) {
+        skippedCount++;
+        continue;
+      }
       
       // Extract key fields
-      const amountStr = row[9]?.toString().trim(); // Value in Obj. Crcy
-      const postingDateStr = row[15]?.toString().trim(); // Posting Date
-      const costElement = row[8]?.toString().trim(); // Cost Element (Kode Akun Biaya)
-      const costCenter = row[10]?.toString().trim(); // Cost Center
+      const amountStr = sapValue(row, columns, 'amount'); // Value in Obj. Crcy
+      const postingDateStr = sapValue(row, columns, 'postingDate'); // Posting Date
+      const costElement = sapValue(row, columns, 'costElement'); // Cost Element (Kode Akun Biaya)
+      const costCenter = sapValue(row, columns, 'costCenter'); // Cost Center
       
       // Optional fields for keterangan
-      const documentNumber = row[19]?.toString().trim(); // Document Number
-      const headerText = row[12]?.toString().trim(); // Document Header Text
-      const text = row[13]?.toString().trim(); // Text
-      const material = row[17]?.toString().trim(); // Material
-      const materialDesc = row[18]?.toString().trim(); // Material Description
+      const documentNumber = sapValue(row, columns, 'documentNumber'); // Document Number
+      const headerText = sapValue(row, columns, 'headerText'); // Document Header Text
+      const text = sapValue(row, columns, 'lineText'); // Text
+      const material = sapValue(row, columns, 'material'); // Material
+      const materialDesc = sapValue(row, columns, 'materialDesc'); // Material Description
 
       // Validate required fields
       if (!amountStr || !postingDateStr) {
@@ -374,18 +454,20 @@ export async function POST(request: NextRequest) {
         accrualId = targetPeriode.accrual.id;
         periodeBulan = targetPeriode.bulan;
       } else {
-        // Original matching logic for global import
-        const poNumber = row[3]?.toString().trim(); // Purchasing Document
-        const companyCode = row[0]?.toString().trim(); // Company Code
+        // Global import: PO first, otherwise Partner order no. -> Assignment/Order.
+        const poNumber = sapValue(row, columns, 'poNumber'); // Purchasing Document
+        const companyCode = sapValue(row, columns, 'companyCode'); // Company Code
+        const partnerOrder = sapValue(row, columns, 'partnerOrder'); // Partner order no.
         
-        if (!poNumber) {
-          errors.push(`Baris ${i + 2}: Missing PO Number for global import`);
+        if (!poNumber && !partnerOrder) {
+          errors.push(`Baris ${i + 2}: Purchasing Document dan Partner order no. kosong`);
           errorCount++;
           continue;
         }
 
         const match = await findAccrualAndPeriode({
-          poNumber,
+          poNumber: poNumber || '',
+          partnerOrder: partnerOrder || undefined,
           companyCode: companyCode || undefined,
           costCenter: costCenter || undefined,
           headerText: headerText || undefined,
@@ -428,9 +510,9 @@ export async function POST(request: NextRequest) {
           },
         });
 
-        // Optional: Update PO number if not present (only for non-targetPeriode imports)
-        if (!targetPeriode) {
-          const poNumber = row[3]?.toString().trim();
+        // Only a real Purchasing Document can populate noPo, never Partner order no.
+        if (!targetPeriode && sapValue(row, columns, 'poNumber')) {
+          const poNumber = sapValue(row, columns, 'poNumber');
           const accrual = await prisma.accrual.findUnique({
             where: { id: accrualId },
             select: { noPo: true }
@@ -465,6 +547,7 @@ export async function POST(request: NextRequest) {
       message: `Import selesai: ${successCount} berhasil, ${errorCount} error`,
       successCount,
       errorCount,
+      skippedCount,
       results,
       errors: errors.length > 0 ? errors : undefined,
     });
