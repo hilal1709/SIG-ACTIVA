@@ -12,6 +12,22 @@ export async function POST(req:NextRequest){
   const id=await device(req), b=await body(req);
   if(b.protocol!==1)throw new AgentError('Unsupported protocol',400);
   const now=new Date();
+  if(b.action==='listJobs'){
+   // Device-scoped and read-only. No heartbeat, lease or report contents are exposed.
+   const scope={deviceId:id,device:{revokedAt:null}} as const;
+   const select={fiscalYear:true,fiscalPeriod:true,status:true,createdAt:true,leaseUntil:true} as const;
+   const [running,queued,recent]=await prisma.$transaction([
+    prisma.hppSyncJob.findMany({where:{...scope,status:'RUNNING'},select,orderBy:{createdAt:'asc'},take:1}),
+    prisma.hppSyncJob.findMany({where:{...scope,status:'QUEUED'},select,orderBy:{createdAt:'asc'},take:39}),
+    prisma.hppSyncJob.findMany({where:{...scope,status:{notIn:['RUNNING','QUEUED']}},select,orderBy:{createdAt:'desc'},take:20}),
+   ],{isolationLevel:'RepeatableRead'});
+   return reply({ok:true,items:[...running,...queued,...recent].map(job=>({
+    kind:'HPP_EXTRACT',year:job.fiscalYear,period:job.fiscalPeriod,
+    status:job.status==='RUNNING'&&!leaseValid(job.status,job.leaseUntil,now)?'LEASE_EXPIRED':job.status,
+    requestedAt:job.createdAt.toISOString(),
+   }))});
+  }
+
   if(b.action==='heartbeat'){
    if(!isAgentState(b.state))throw new AgentError('Invalid agent state',400);
    const result=await prisma.$transaction(async tx=>{

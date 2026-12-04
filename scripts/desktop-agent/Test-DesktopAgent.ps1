@@ -1,5 +1,6 @@
 $ErrorActionPreference='Stop'
 $src=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Run-DesktopAgent.ps1'))
+$src=$src.Replace('Local\SIGActiva-DesktopAgent-Worker',('Local\SIGActiva-DesktopAgent-Test-'+[Guid]::NewGuid().ToString('N')))
 $rx='(?m)^ Invoke-RestMethod -Method Post -Uri \$endpoint[^\r\n]*'
 if(-not [regex]::IsMatch($src,$rx)){throw 'No transport seam'}
 $src=[regex]::Replace($src,$rx,' & $global:SigTestNetwork $payload')

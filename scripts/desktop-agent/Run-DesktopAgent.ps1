@@ -57,13 +57,15 @@ $lastContact=$null
 $profile=$null
 $hpp=$catalog.handlers.PSObject.Properties['HPP_EXTRACT']
 $requiresSap=$null -ne $hpp -and $hpp.Value.mode -eq 'LocalAdapter'
-if($requiresSap){
- if(-not $SapProfilePath){throw 'Provide -SapProfilePath for SAP extraction.'}
- $profile=Get-Content -LiteralPath $SapProfilePath -Raw | ConvertFrom-Json
+if($requiresSap -and -not $SapProfilePath){throw 'Provide -SapProfilePath for SAP extraction.'}
+function Read-LocalSapProfile {
+ if(-not (Test-Path -LiteralPath $SapProfilePath -PathType Leaf)){return $null}
+ $candidate=Get-Content -LiteralPath $SapProfilePath -Raw|ConvertFrom-Json
  foreach($key in @('connection','system','client','sapUser','openOnDemand')){
-  if($null -eq $profile.PSObject.Properties[$key]){throw 'Incomplete local SAP profile.'}
+  if($null -eq $candidate.PSObject.Properties[$key]){throw 'Incomplete local SAP profile.'}
  }
- if($profile.openOnDemand -isnot [bool]){throw 'Invalid local SAP profile.'}
+ if($candidate.openOnDemand -isnot [bool]){throw 'Invalid local SAP profile.'}
+ return $candidate
 }
 function Write-Status([string]$state){
  $status=@{state=$state;updatedUtc=[DateTime]::UtcNow.ToString('o');lastContactUtc=$script:lastContact}
@@ -85,6 +87,8 @@ function Heartbeat([string]$state){
 }
 function Get-SapReadiness([switch]$Open){
  if(-not $requiresSap){return 'READY'}
+ try{$script:profile=Read-LocalSapProfile}catch{return 'SAP_BLOCKED'}
+ if($null -eq $profile){return 'WAITING_LOGIN'}
  try{
   $status=& (Join-Path $PSScriptRoot 'Ensure-SapSession.ps1') -Connection $profile.connection -System $profile.system -Client $profile.client -SapUser $profile.sapUser -Open:$Open -TimeoutSeconds 8
   if($status -eq 'SAP_READY'){return 'READY'}
@@ -100,15 +104,17 @@ try{
  $opened=$false
  Write-Host 'SIG Activa Desktop Agent. Press Ctrl+C to stop.'
  do{
+  if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pause-agent.flag')){break}
   $job=$null
   try{
    $state=Get-SapReadiness
    $ping=Heartbeat $state
+   if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pause-agent.flag')){break}
    if($state -eq 'READY'){
     $opened=$false
     $poll=Send-Request @{action='poll'}
     $job=$poll.job
-   }elseif($state -eq 'WAITING_LOGIN' -and $ping.hasQueued -eq $true -and $requiresSap -and $profile.openOnDemand -and -not $opened){
+   }elseif($state -eq 'WAITING_LOGIN' -and $ping.hasQueued -eq $true -and $requiresSap -and $null -ne $profile -and $profile.openOnDemand -and -not $opened){
     $opened=$true
     $state=Get-SapReadiness -Open
     $null=Heartbeat $state
@@ -186,7 +192,13 @@ try{
    Write-Status 'DISCONNECTED'
    Write-Warning 'Request not confirmed. Check SIG Activa connection, token and deployment protection.'
   }
-  if(-not $Once){Start-Sleep -Seconds 15}
+  if(-not $Once){
+   for($second=0;$second -lt 15;$second++){
+    if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pause-agent.flag')){break}
+    Start-Sleep -Seconds 1
+   }
+  }
+  if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pause-agent.flag')){break}
  }while(-not $Once)
 }finally{
  try{if($owns){Write-Status 'STOPPED'}}finally{if($owns){$mutex.ReleaseMutex()};$mutex.Dispose()}
