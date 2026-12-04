@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import Sidebar from '../components/Sidebar';
 import Header from '../components/Header';
+import TableColumnFilter, {matchesColumnFilters,type ColumnFilters} from '../components/TableColumnFilter';
 import { Upload, FileSpreadsheet, Download, ChevronLeft, ChevronRight, Trash2, ChevronDown, Loader2, Sparkles, RotateCcw } from 'lucide-react';
 import { useRealtimeUpdates } from '@/hooks/useRealtimeUpdates';
 import { gsap } from 'gsap';
@@ -1225,11 +1226,94 @@ const FMT_M   = new Intl.NumberFormat('id-ID', { minimumFractionDigits: 2, maxim
 const fmtRp  = (n: number) => FMT_RP.format(n);
 const fmtPct = (n: number) => FMT_PCT.format(n) + '%';
 
+const DIRECT_GAP_DIRECTION_ACCOUNTS = new Set([
+  '71510001',
+  '71510002',
+  '71510003',
+  '71510004',
+  '71510098',
+  '71560001',
+]);
+
+const getGapMovement = (accountCode: string, gap: number): 'Kenaikan' | 'Penurunan' => {
+  const normalizedCode = (accountCode.match(/\d{8}/)?.[0] ?? accountCode).trim();
+  const directDirection = DIRECT_GAP_DIRECTION_ACCOUNTS.has(normalizedCode);
+  const isIncrease = directDirection ? gap > 0 : gap < 0;
+  return isIncrease ? 'Kenaikan' : 'Penurunan';
+};
+
+const REASON_TITLE_ACRONYMS: Record<string, string> = {
+  PSAK: 'PSAK',
+  ROU: 'RoU',
+  OI: 'OI',
+  EXP: 'EXP',
+  KI: 'KI',
+  SLL: 'SLL',
+  BNI: 'BNI',
+  BSI: 'BSI',
+  SLA: 'SLA',
+  K3: 'K3',
+};
+
+const formatReasonAccountName = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return 'Akun ini';
+
+  return trimmed
+    .split(/\s+/)
+    .map((token) => {
+      const bare = token.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+      const preserved = REASON_TITLE_ACRONYMS[bare.toUpperCase()];
+      if (preserved) return token.replace(bare, preserved);
+
+      return token
+        .toLowerCase()
+        .replace(/(^|[-(/])([a-z])/g, (_match, prefix: string, letter: string) => prefix + letter.toUpperCase());
+    })
+    .join(' ');
+};
+
+const YOY_PRINCIPAL_REASON_ACCOUNTS = new Set(['71510001', '71510002']);
+const MONTH_NAMES_ID = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
+
+const formatYoYPrincipalPeriod = (ac: AmountCol | undefined, relation: 'previous' | 'current'): string => {
+  if (!ac) return '';
+  const normalized = `${ac.yearLabel ?? ''} ${ac.dateLabel ?? ''} ${ac.label ?? ''}`;
+  const year = normalized.match(/20\d{2}/)?.[0] ?? '';
+  let month = 0;
+
+  const db = ac.label.match(/^20\d{2}\.(\d{2})$/);
+  if (db) month = Number(db[1]);
+
+  if (!month) {
+    const monthMap: Record<string, number> = {
+      jan: 1, feb: 2, mar: 3, apr: 4, mei: 5, may: 5, jun: 6,
+      jul: 7, aug: 8, agu: 8, sep: 9, oct: 10, okt: 10, nov: 11,
+      dec: 12, des: 12,
+    };
+    const lower = normalized.toLowerCase();
+    for (const [token, value] of Object.entries(monthMap)) {
+      if (new RegExp(`\\b${token}`, 'i').test(lower)) {
+        month = value;
+        break;
+      }
+    }
+  }
+
+  const monthLabel = month >= 1 && month <= 12 ? MONTH_NAMES_ID[month - 1] : '';
+  const periodLabel = [monthLabel, year].filter(Boolean).join(' ');
+  return periodLabel ? `Saldo Pokok ${periodLabel}` : 'Saldo Pokok';
+};
+
 /** Build a full deterministic analysis string from period data (pre-AI) */
 const buildTemplateReason = (
   gap: number,
   pct: number,
   accountName: string,
+  accountCode: string,
   side: 'mom' | 'yoy' | 'ytd',
   amountCols: AmountCol[],
   rowValues: (string | number)[],
@@ -1238,7 +1322,7 @@ const buildTemplateReason = (
   klasifikasi?: string,
   subBreakdown?: { klasifikasi: string; currAmount: number; prevAmount: number }[],
 ): string => {
-  const name = accountName || 'Akun ini';
+  const name = formatReasonAccountName(accountName);
   const absPct = Math.abs(pct);
   const currAC    = amountCols[currIdx];
   const ytdUpTo   = side === 'ytd' ? getAmountColMonthLabel(currAC) : '';
@@ -1249,8 +1333,10 @@ const buildTemplateReason = (
   if (gap === 0)
     return `Tidak ada fluktuasi ${modeLabel} — nilai ${name} tidak berubah pada periode ini.`;
 
-  const dir    = gap > 0 ? 'Kenaikan' : 'Penurunan';
-  const dirLow = gap > 0 ? 'kenaikan' : 'penurunan';
+  // Materiality threshold for Rekap Reason MoM/YoY: fluctuations below Rp1 million are not shown.
+  if (side !== 'ytd' && Math.abs(gap) < 1_000_000) return '';
+
+  const dir = getGapMovement(accountCode, gap);
   const abs    = Math.abs(gap);
   const fmtAmt = (n: number) => {
     const a = Math.abs(n);
@@ -1270,15 +1356,42 @@ const buildTemplateReason = (
   // Sub-breakdown lines per klasifikasi
   if (subBreakdown && subBreakdown.length > 0) {
     const breakdownLines = subBreakdown
-      .filter(b => b.currAmount !== 0 || b.prevAmount !== 0)
+      // Show only material drivers (>= Rp1 million) for MoM, YoY, and YtD.
+      .filter(b => {
+        const bGap = b.currAmount - b.prevAmount;
+        return Math.abs(bGap) >= 1_000_000;
+      })
+      // List drivers that move in the same direction as the total fluctuation first.
+      // Example: if the total is a decrease, show all decreases before increases.
+      // Preserve the existing relative order within each direction group.
+      .sort((a, b) => {
+        const aGap = a.currAmount - a.prevAmount;
+        const bGap = b.currAmount - b.prevAmount;
+        const totalMovement = getGapMovement(accountCode, gap);
+        const aPriority = getGapMovement(accountCode, aGap) === totalMovement ? 0 : 1;
+        const bPriority = getGapMovement(accountCode, bGap) === totalMovement ? 0 : 1;
+        return aPriority - bPriority;
+      })
       .map(b => {
         const bGap = b.currAmount - b.prevAmount;
-        const sign = bGap > 0 ? '+' : '';
-        return `   - ${b.klasifikasi} ${fmtAmt(b.currAmount)} (${sign}${fmtAmt(bGap)})`;
+        const movement = getGapMovement(accountCode, bGap);
+        const driverLine = `   - ${movement} ${b.klasifikasi} senilai ${fmtAmt(bGap)}`;
+
+        const normalizedAccountCode = (accountCode.match(/\d{8}/)?.[0] ?? accountCode).trim();
+        if (side === 'yoy' && YOY_PRINCIPAL_REASON_ACCOUNTS.has(normalizedAccountCode)) {
+          const previousPrincipal = formatYoYPrincipalPeriod(prevAC, 'previous');
+          const currentPrincipal = formatYoYPrincipalPeriod(currAC, 'current');
+          return [driverLine, `        ${previousPrincipal}`, `        ${currentPrincipal}`].join('\n');
+        }
+
+        return driverLine;
       });
     if (breakdownLines.length > 0) {
       return [header, ...breakdownLines].join('\n');
     }
+    // If source breakdown exists but every driver is below Rp1 million,
+    // keep only the material account-level header and suppress immaterial detail lines.
+    return header;
   }
 
   // Fallback: no breakdown available
@@ -1581,6 +1694,10 @@ export default function FluktuasiOIPage() {
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [kaPage,    setKaPage]    = useState(0);
   const [rekapPage, setRekapPage] = useState(0);
+  const [kaColumnFilters,setKaColumnFilters]=useState<ColumnFilters>({});
+  const [rekapColumnFilters,setRekapColumnFilters]=useState<ColumnFilters>({});
+  const [keywordColumnFilters,setKeywordColumnFilters]=useState<ColumnFilters>({});
+  const columnControl=(label:string, id:string, filters:ColumnFilters, setter:React.Dispatch<React.SetStateAction<ColumnFilters>>, resetPage:()=>void)=><TableColumnFilter label={label} value={filters[id]??''} onChange={value=>{resetPage();setter(prev=>{const next={...prev};if(value)next[id]=value;else delete next[id];return next;});}}/>;
   // -- AI Reason State --------------------------------------------------------
   const [aiReasons,  setAiReasons]  = useState<Record<number, { mom?: string; yoy?: string; ytd?: string }>>({}); 
   const [aiLoading,  setAiLoading]  = useState<Record<string, boolean>>({});
@@ -3308,19 +3425,10 @@ export default function FluktuasiOIPage() {
   }, [activeSheet, recentKaPeriodeSet]);
   // True only when row data is actually present (rows are stripped when saved to DB)
   const hasSheetRows = useMemo(() => sheetDataList.some(sd => sd.rows.length > 0), [sheetDataList]);
-  const kaTotalPages = Math.ceil(kaRows.length / KA_PAGE_SIZE);
-  const kaPageRows   = useMemo(() => kaRows.slice(kaPage * KA_PAGE_SIZE, (kaPage + 1) * KA_PAGE_SIZE), [kaRows, kaPage]);
-
-  // Keep KA pagination valid when a new upload changes row counts.
-  useEffect(() => {
-    const maxPage = Math.max(0, kaTotalPages - 1);
-    setKaPage((p) => Math.min(p, maxPage));
-  }, [kaTotalPages]);
-
-  // Re-run keyword matching live on the visible KA rows so that keywords added/changed
-  // after upload are reflected immediately without needing to re-upload the file.
-  const liveKaPageRows = useMemo(() => {
-    if (!kaPageRows.length || !keywords.length) return kaPageRows;
+  // Compile live keyword context once; only classify all candidate rows when
+  // a generated Klasifikasi/Remark column is actually being searched.
+  const classifyKaRow = useMemo(() => {
+    if (!keywords.length) return (row: Record<string, any>) => row;
     const sheetCode = (activeSheet?.sheetName ?? '').match(/^(\d{5,})/)?.[1] ?? activeSheet?.sheetName ?? '';
     const hdrs      = activeSheet?.headers ?? [];
     // Use stored index; fallback to header-name detection for old DB-loaded data
@@ -3336,7 +3444,7 @@ export default function FluktuasiOIPage() {
       if (!ac) return true;
       return ac.split(',').map(s => s.trim()).includes(sheetCode);
     });
-    return kaPageRows.map(row => {
+    return (row: Record<string, any>) => {
       // Prefer __klasifikasi_raw (set at upload); fallback to live header lookup for DB-loaded rows
       const rawK  = String(row['__klasifikasi_raw'] ?? '') ||
                     (kColIdx >= 0 ? String(row[hdrs[kColIdx]] ?? '') : '');
@@ -3348,8 +3456,26 @@ export default function FluktuasiOIPage() {
         __klasifikasi: matchKeywords(rawK, scopedKw, 'klasifikasi', docno, row),
         __remark:      matchKeywords(rawR, scopedKw, 'remark',       docno, row),
       } as Record<string, any>;
+    };
+  }, [keywords, activeSheet]);
+  const kaFilteredRows = useMemo(() => {
+    const entries=kaRows.map((row,index)=>({row,index}));
+    if(!Object.values(kaColumnFilters).some(value=>value.trim()))return entries;
+    const generated=Object.keys(kaColumnFilters).some(key=>key==='__klasifikasi'||key==='__remark');
+    return entries.filter(entry=>{
+      const row=generated?classifyKaRow(entry.row):entry.row;
+      return matchesColumnFilters(kaColumnFilters,column=>{
+        const value=row[column];
+        if(typeof value==='number'&&/date|tanggal|tgl/i.test(column)&&value>40000&&value<70000)return [value,excelSerialToDateStr(value)];
+        if(typeof value==='number'&&/amount|amt|nilai|jumlah/i.test(column))return [value,value.toLocaleString('id-ID')];
+        return value;
+      });
     });
-  }, [kaPageRows, keywords, activeSheet]);
+  },[kaRows,kaColumnFilters,classifyKaRow]);
+  const kaTotalPages = Math.ceil(kaFilteredRows.length / KA_PAGE_SIZE);
+  const kaShownPage=Math.max(0,Math.min(kaPage,kaTotalPages-1));
+  const liveKaPageRows=useMemo(()=>kaFilteredRows.slice(kaShownPage*KA_PAGE_SIZE,(kaShownPage+1)*KA_PAGE_SIZE).map(entry=>({...entry,row:classifyKaRow(entry.row)})),[kaFilteredRows,kaShownPage,classifyKaRow]);
+  useEffect(()=>{setKaPage(p=>Math.min(p,Math.max(0,kaTotalPages-1)));},[kaTotalPages]);
 
   // Precomputed amountCols set for O(1) lookup per cell
   const amtColMap = useMemo(() => {
@@ -3499,9 +3625,7 @@ export default function FluktuasiOIPage() {
   }, [rekapDisplayRows, acctReasonMapLive, rekapSheetData, sheetDataList, momSel, yoySel, ytdSel]);
 
   const rekapTotalPages = Math.ceil(rekapDisplayRowsLive.length / REKAP_PAGE_SIZE);
-  const rekapPageRows   = useMemo(() =>
-    rekapDisplayRowsLive.slice(rekapPage * REKAP_PAGE_SIZE, (rekapPage + 1) * REKAP_PAGE_SIZE),
-  [rekapDisplayRowsLive, rekapPage]);
+
 
   // Keep rekap pagination valid when a new upload changes filtered row counts.
   useEffect(() => {
@@ -3514,6 +3638,7 @@ export default function FluktuasiOIPage() {
   useEffect(() => { switchRef.current = sheetDataList; }, [sheetDataList]);
   const switchTab = useCallback((idx: number) => {
     setActiveSheetIdx(idx);
+    setKaColumnFilters({});
     setKaPage(0);
     const target = switchRef.current[idx];
     if (target && target.rows.length === 0) {
@@ -3690,8 +3815,19 @@ export default function FluktuasiOIPage() {
         const akunSearch = keywordAkunSearch.toLowerCase();
         return (kw.accountCodes ?? '').toLowerCase().includes(akunSearch);
       })
+      .filter(kw => matchesColumnFilters(keywordColumnFilters, column => {
+        switch(column){
+          case 'Keyword': return [kw.keyword, kw.keyword.replace(/^(?:regex|not|docno|col):/i,'').trim()];
+          case 'Type': return kw.type;
+          case 'Result/Output': return kw.result || (kw.keyword.toLowerCase().startsWith('regex:')?'{match}':'—');
+          case 'Priority': return kw.priority;
+          case 'Berlaku di Akun': return kw.accountCodes || 'Semua';
+          case 'Cek di Kolom': return kw.sourceColumn ? parseSourceColumns(kw.sourceColumn) : 'Otomatis';
+          default: return '';
+        }
+      }))
       .sort((a, b) => b.id - a.id),
-  [keywords, keywordFilter, keywordSearch, keywordAkunSearch]);
+  [keywords, keywordFilter, keywordSearch, keywordAkunSearch, keywordColumnFilters]);
 
   // -- Parse natural language preview (avoid re-running on every unrelated render) --
   const parsedNaturalInput = useMemo(
@@ -3815,15 +3951,15 @@ export default function FluktuasiOIPage() {
       const prevYoYPer = amountColIndexToPeriode(amountCols, effYP);
 
       const mom = Math.abs(row.gapMoM) !== 0
-        ? buildTemplateReason(row.gapMoM, row.pctMoM, descVal, 'mom', amountCols, row.values, effMC, effMP, undefined,
+        ? buildTemplateReason(row.gapMoM, row.pctMoM, descVal, acctCode, 'mom', amountCols, row.values, effMC, effMP, undefined,
             getBreakdown(acctCode, currPer, prevMoMPer))
         : '';
       const yoy = Math.abs(row.gapYoY) !== 0
-        ? buildTemplateReason(row.gapYoY, row.pctYoY, descVal, 'yoy', amountCols, row.values, effYC, effYP, undefined,
+        ? buildTemplateReason(row.gapYoY, row.pctYoY, descVal, acctCode, 'yoy', amountCols, row.values, effYC, effYP, undefined,
             getBreakdown(acctCode, amountColIndexToPeriode(amountCols, effYC), prevYoYPer))
         : '';
       const ytd = Math.abs(row.gapYtD) !== 0
-        ? buildTemplateReason(row.gapYtD, row.pctYtD, descVal, 'ytd', amountCols, row.values, effYtdC, effYtdP, undefined,
+        ? buildTemplateReason(row.gapYtD, row.pctYtD, descVal, acctCode, 'ytd', amountCols, row.values, effYtdC, effYtdP, undefined,
             getYtdBreakdown(acctCode, ytdCurrPeriodKeys, ytdPrevPeriodKeys))
         : '';
       map.set(idx, { mom, yoy, ytd });
@@ -3995,26 +4131,26 @@ export default function FluktuasiOIPage() {
             </div>
 
             <div className="overflow-x-auto -mx-2 sm:mx-0">
-              <table className="w-full min-w-[600px]">
+              <table data-sig-native-filter className="w-full min-w-[600px]">
                 <thead className="bg-gray-50 border-b border-gray-200">
                   <tr>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                      Keyword
+                      {columnControl('Keyword','Keyword',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-center text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                      Type
+                      {columnControl('Type','Type',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                      Result/Output
+                      {columnControl('Result/Output','Result/Output',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-center text-xs font-semibold text-gray-700 uppercase tracking-wider">
-                      Priority
+                      {columnControl('Priority','Priority',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider hidden sm:table-cell">
-                      Berlaku di Akun
+                      {columnControl('Berlaku di Akun','Berlaku di Akun',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider hidden lg:table-cell">
-                      Cek di Kolom
+                      {columnControl('Cek di Kolom','Cek di Kolom',keywordColumnFilters,setKeywordColumnFilters,()=>setKeywordPage(0))}
                     </th>
                     <th className="px-2 sm:px-4 py-2 sm:py-3 text-center text-xs font-semibold text-gray-700 uppercase tracking-wider">
                       Aksi
@@ -4402,20 +4538,20 @@ export default function FluktuasiOIPage() {
                 <div ref={kaTableRef} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
                   <div className="flex-shrink-0 px-4 py-2 border-b border-gray-100 text-xs text-gray-500 flex flex-wrap items-center gap-3">
                     <span>G/L Account: <span className="font-semibold text-gray-800">{activeSheet.sheetName}</span></span>
-                    <span><span className="font-semibold text-gray-800">{kaRows.length}</span> baris</span>
+                    <span><span className="font-semibold text-gray-800">{kaFilteredRows.length}</span> baris</span>
                     <span><span className="font-semibold" style={{ color: '#4472C4' }}>{activeSheet.headers.length}</span> kolom asli + <span className="font-semibold" style={{ color: '#C00000' }}>3</span> kolom sistem</span>
                     {kaTotalPages > 1 && (
                       <span className="ml-auto flex items-center gap-1">
-                        <button onClick={() => setKaPage((p) => Math.max(0, p - 1))} disabled={kaPage === 0}
+                        <button onClick={() => setKaPage((p) => Math.max(0, p - 1))} disabled={kaShownPage === 0}
                           className="px-2 py-0.5 rounded border text-gray-600 hover:bg-gray-100 disabled:opacity-30">‹</button>
-                        <span className="text-gray-500">Hal {kaPage + 1}/{kaTotalPages}</span>
-                        <button onClick={() => setKaPage((p) => Math.min(kaTotalPages - 1, p + 1))} disabled={kaPage === kaTotalPages - 1}
+                        <span className="text-gray-500">Hal {kaShownPage + 1}/{kaTotalPages}</span>
+                        <button onClick={() => setKaPage((p) => Math.min(kaTotalPages - 1, p + 1))} disabled={kaShownPage === kaTotalPages - 1}
                           className="px-2 py-0.5 rounded border text-gray-600 hover:bg-gray-100 disabled:opacity-30">›</button>
                       </span>
                     )}
                   </div>
                   <div style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
-                    <table className="min-w-full text-[11px]" style={{ borderCollapse: 'collapse' }}>
+                    <table data-sig-native-filter className="min-w-full text-[11px]" style={{ borderCollapse: 'collapse' }}>
                       <thead>
                         <tr style={{ position: 'sticky', top: 0, zIndex: 10, height: '32px' }}>
                           <th className="px-2 py-2 text-center font-semibold text-white whitespace-nowrap"
@@ -4423,18 +4559,18 @@ export default function FluktuasiOIPage() {
                           {activeSheet.headers.map((h, idx) => (
                             <th key={h} className="px-3 py-2 text-left font-semibold text-white whitespace-nowrap"
                               style={{ backgroundColor: '#4472C4', border: '1px solid #3a62a8', height: '32px' }}>
-                              {activeSheet.originalHeaders?.[idx] ?? h}
+                              {columnControl(activeSheet.originalHeaders?.[idx] ?? h,h,kaColumnFilters,setKaColumnFilters,()=>setKaPage(0))}
                             </th>
                           ))}
                           {ADDED_KA_HEADERS.map((h) => (
                             <th key={h} className="px-3 py-2 text-left font-semibold text-white whitespace-nowrap"
-                              style={{ backgroundColor: '#C00000', border: '1px solid #900000', height: '32px' }}>{h}</th>
+                              style={{ backgroundColor: '#C00000', border: '1px solid #900000', height: '32px' }}>{columnControl(h,h==='Periode'?'__periode':h==='Klasifikasi'?'__klasifikasi':'__remark',kaColumnFilters,setKaColumnFilters,()=>setKaPage(0))}</th>
                           ))}
                         </tr>
                       </thead>
                       <tbody>
-                        {liveKaPageRows.map((row, ri) => {
-                          const globalRi = kaPage * KA_PAGE_SIZE + ri;
+                        {!liveKaPageRows.length&&<tr><td colSpan={activeSheet.headers.length+4} className="p-4 text-center text-gray-500">Tidak ada data sesuai filter</td></tr>}
+                        {liveKaPageRows.map(({row,index:globalRi}, ri) => {
                           const rowBg = globalRi % 2 === 0 ? '#ffffff' : '#eff6ff';
                           const addBg = globalRi % 2 === 0 ? '#fff5f5' : '#fff0f0';
                           return (
@@ -4513,6 +4649,42 @@ export default function FluktuasiOIPage() {
             const prevLabel  = prevAmt?.dateLabel  || prevAmt?.label  || '';
             const yoyLabel   = yoyPrev?.dateLabel  || yoyPrev?.label  || '';
             const hasData    = (row: RekapSheetRow) => row.values.some(v => v !== '' && v !== null);
+            const rekapFilterControl=(id:string,label:string)=>columnControl(label,id,rekapColumnFilters,setRekapColumnFilters,()=>setRekapPage(0));
+            const validRekapKeys=new Set(['account',...descColIdxList.map(i=>'desc:'+i),...visibleAmountCols.map(ac=>'amount:'+ac.colIdx),...(hasYtdData?['ytdCurrent','ytdPrevious']:[]),'gapMoM','pctMoM','reasonMoM','gapYoY','pctYoY','reasonYoY','gapYtD','pctYtD','reasonYtD']);
+            const activeRekapFilters=Object.fromEntries(Object.entries(rekapColumnFilters).filter(([key])=>validRekapKeys.has(key)));
+            const rekapFilterActive=Object.values(activeRekapFilters).some(value=>value.trim());
+            const rekapMatches=rekapDisplayRowsLive.map((row,index)=>({row,index})).filter(({row,index})=>{
+              if(!rekapFilterActive)return true;
+              const acct=String(row.values[accountColIdx]??'');
+              const category=row.type==='category',accountSubtotal=row.type==='subtotal'&&/^\d{5,}$/.test(acct);
+              const hideMovement=category||accountSubtotal,hideReason=category||row.type==='subtotal';
+              const rowHasData=hasData(row);
+              const amount=(v:number)=>[fmtRp(v),String(v)];
+              const pct=(v:number)=>[fmtPct(v),String(v)];
+              const reason=(side:'mom'|'yoy'|'ytd')=>hideReason||side==='ytd'&&!hasYtdData?'':side in (aiReasons[index]??{})?(aiReasons[index]?.[side]??''):(rekapTemplateReasons.get(index)?.[side]??'');
+              return matchesColumnFilters(activeRekapFilters,key=>{
+                if(key==='account')return acct;
+                if(key.startsWith('desc:'))return row.values[Number(key.slice(5))];
+                if(key.startsWith('amount:')){const v=row.values[Number(key.slice(7))];return accountSubtotal||v===''||v===null||v===undefined?'':amount(parseNum(v));}
+                switch(key){
+                  case 'ytdCurrent':return rowHasData?amount(row.ytdCurrV):'';
+                  case 'ytdPrevious':return rowHasData?amount(row.ytdPrevV):'';
+                  case 'gapMoM':return !hideMovement&&rowHasData?amount(row.gapMoM):'';
+                  case 'pctMoM':return !hideMovement&&rowHasData?pct(row.pctMoM):'';
+                  case 'reasonMoM':return reason('mom');
+                  case 'gapYoY':return !hideMovement&&rowHasData?amount(row.gapYoY):'';
+                  case 'pctYoY':return !hideMovement&&rowHasData?pct(row.pctYoY):'';
+                  case 'reasonYoY':return reason('yoy');
+                  case 'gapYtD':return !hideMovement&&rowHasData&&hasYtdData?amount(row.gapYtD):'';
+                  case 'pctYtD':return !hideMovement&&rowHasData&&hasYtdData?pct(row.pctYtD):'';
+                  case 'reasonYtD':return reason('ytd');
+                  default:return '';
+                }
+              });
+            });
+            const rekapTotalPages=Math.ceil(rekapMatches.length/REKAP_PAGE_SIZE);
+            const shownRekapPage=Math.max(0,Math.min(rekapPage,rekapTotalPages-1));
+            const rekapPageRows=rekapMatches.slice(shownRekapPage*REKAP_PAGE_SIZE,(shownRekapPage+1)*REKAP_PAGE_SIZE);
 
             // -- AI reason cell renderer --------------------------------------
             const ReasonCell = ({
@@ -4797,14 +4969,15 @@ export default function FluktuasiOIPage() {
                   );
                 })()}
 
+                {rekapFilterActive&&<div className="px-4 py-2 text-xs text-gray-600 flex flex-wrap items-center justify-between gap-2"><span>{rekapMatches.length} baris sesuai filter · subtotal dan export tetap menggunakan data laporan asli.</span><button type="button" className="text-red-700 underline" onClick={()=>{setRekapColumnFilters({});setRekapPage(0);}}>Reset filter kolom</button></div>}
                 {rekapTotalPages > 1 && (
                   <div className="flex-shrink-0 px-4 py-2 border-b border-gray-100 flex items-center justify-between text-xs text-gray-500">
-                    <span><span className="font-semibold text-gray-800">{rekapDisplayRowsLive.length}</span> baris</span>
+                    <span><span className="font-semibold text-gray-800">{rekapMatches.length}</span> baris</span>
                     <span className="flex items-center gap-1">
-                      <button onClick={() => setRekapPage((p) => Math.max(0, p - 1))} disabled={rekapPage === 0}
+                      <button onClick={() => setRekapPage(Math.max(0, shownRekapPage - 1))} disabled={shownRekapPage === 0}
                         className="px-2 py-0.5 rounded border text-gray-600 hover:bg-gray-100 disabled:opacity-30">‹</button>
-                      <span>Hal {rekapPage + 1}/{rekapTotalPages}</span>
-                      <button onClick={() => setRekapPage((p) => Math.min(rekapTotalPages - 1, p + 1))} disabled={rekapPage === rekapTotalPages - 1}
+                      <span>Hal {shownRekapPage + 1}/{rekapTotalPages}</span>
+                      <button onClick={() => setRekapPage(Math.min(rekapTotalPages - 1, shownRekapPage + 1))} disabled={shownRekapPage === rekapTotalPages - 1}
                         className="px-2 py-0.5 rounded border text-gray-600 hover:bg-gray-100 disabled:opacity-30">›</button>
                     </span>
                   </div>
@@ -4812,7 +4985,7 @@ export default function FluktuasiOIPage() {
 
                 <div style={{ display: 'flex', flexDirection: 'column', flex: 1, position: 'relative', height: '80vh' }}>
                   <div style={{ flex: 1, overflow: 'auto', position: 'relative' }}>
-                    <table className="w-full text-[11px]" style={{ borderCollapse: 'collapse', tableLayout: 'auto', minWidth: '1000px' }}>
+                    <table data-sig-native-filter className="w-full text-[11px]" style={{ borderCollapse: 'collapse', tableLayout: 'auto', minWidth: '1000px' }}>
                     <thead>
                       {/* -- Row 1: year group labels -- */}
                       <tr style={{ position: 'sticky', top: 0, zIndex: 10, height: '18px' }}>
@@ -4868,20 +5041,20 @@ export default function FluktuasiOIPage() {
                       {/* -- Row 2: date labels -- */}
                       <tr style={{ position: 'sticky', top: '18px', zIndex: 10, height: '18px' }}>
                         <th className="px-3 py-0.5 text-white text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', position: 'sticky', left: 0, zIndex: 11, minWidth: '80px', height: '18px' }}>Account</th>
+                          style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', position: 'sticky', left: 0, zIndex: 11, minWidth: '80px', height: '18px' }}>{rekapFilterControl('account','Account')}</th>
                         {descColIdxList.map((ci, descIdx) => {
                           const leftPos = 80 + (descIdx * 200);
                           return (
                             <th key={ci} className="px-3 py-0.5 text-white text-[10px] font-semibold italic text-center"
                               style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', minWidth: '180px', position: 'sticky', left: `${leftPos}px`, zIndex: 11 }}>
-                              {rekapSheetData.originalHeaders?.[ci] || rekapSheetData.headers[ci]}
+                              {rekapFilterControl('desc:'+ci,rekapSheetData.originalHeaders?.[ci] || rekapSheetData.headers[ci])}
                             </th>
                           );
                         })}
                         {visibleAmountCols.map((ac) => (
                           <th key={ac.colIdx} className="px-3 py-0.5 text-white text-[10px] font-semibold text-center whitespace-nowrap"
                             style={{ backgroundColor: ac.isCumulative ? '#E36C09' : '#244185', border: '1px solid rgba(255,255,255,0.2)', minWidth: '90px' }}>
-                            {ac.dateLabel || ac.label}
+                            {rekapFilterControl('amount:'+ac.colIdx,ac.dateLabel || ac.label)}
                           </th>
                         ))}
                         {/* Dynamic YtD value column headers */}
@@ -4889,48 +5062,45 @@ export default function FluktuasiOIPage() {
                           <>
                             <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
                               style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00', minWidth: '100px' }}>
-                              YtD {ytdCLabel}
+                              {rekapFilterControl('ytdCurrent','YtD '+ytdCLabel)}
                             </th>
                             <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
                               style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00', minWidth: '100px' }}>
-                              YtD {ytdPLabel}
+                              {rekapFilterControl('ytdPrevious','YtD '+ytdPLabel)}
                             </th>
                           </>
                         )}
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>GAP<br/>MoM</th>
+                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>{rekapFilterControl('gapMoM','GAP MoM')}</th>
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>MoM<br/>%</th>
+                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>{rekapFilterControl('pctMoM','MoM %')}</th>
                         <th className="px-3 py-0.5 text-white text-[10px] font-semibold text-center"
                           style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', minWidth: '300px' }}>
-                          vs {prevLabel}
+                          {rekapFilterControl('reasonMoM','vs '+prevLabel)}
                         </th>
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>GAP<br/>YoY</th>
+                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>{rekapFilterControl('gapYoY','GAP YoY')}</th>
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>YoY<br/>%</th>
+                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>{rekapFilterControl('pctYoY','YoY %')}</th>
                         <th className="px-3 py-0.5 text-white text-[10px] font-semibold text-center"
                           style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', minWidth: '300px' }}>
-                          vs {yoyLabel}
+                          {rekapFilterControl('reasonYoY','vs '+yoyLabel)}
                         </th>
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center whitespace-nowrap"
-                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>GAP<br/>YtD</th>
+                          style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00' }}>{rekapFilterControl('gapYtD','GAP YtD')}</th>
                         <th className="px-3 py-0.5 text-black text-[10px] font-semibold text-center"
                           style={{ backgroundColor: '#FFC000', border: '1px solid #cc9a00', minWidth: '120px' }}>
-                          {hasYtdData && ytdCLabel && ytdPLabel
-                            ? `${ytdCLabel} vs ${ytdPLabel}`
-                            : (rekapSheetData.ytdLabel || 'YtD %')}
+                          {rekapFilterControl('pctYtD',hasYtdData && ytdCLabel && ytdPLabel ? `${ytdCLabel} vs ${ytdPLabel}` : (rekapSheetData.ytdLabel || 'YtD %'))}
                         </th>
                         <th className="px-3 py-0.5 text-white text-[10px] font-semibold text-center"
                           style={{ backgroundColor: '#244185', border: '1px solid rgba(255,255,255,0.15)', minWidth: '300px' }}>
-                          vs {ytdPLabel || ytdCLabel || 'YtD'}
+                          {rekapFilterControl('reasonYtD','vs '+(ytdPLabel || ytdCLabel || 'YtD'))}
                         </th>
                       </tr>
                     </thead>
                     <tbody ref={rekapBodyRef as React.Ref<HTMLTableSectionElement>}>
                       {rekapPageRows.length > 0 ? (
-                        rekapPageRows.map((row, ri) => {
-                        const globalRi  = rekapPage * REKAP_PAGE_SIZE + ri;
+                        rekapPageRows.map(({row,index:globalRi}, ri) => {
                         const s         = rekapRowStyle(row.type, globalRi);
                         const acctVal    = String(row.values[accountColIdx] ?? '');
                         const descVal    = descColIdx >= 0 ? String(row.values[descColIdx] ?? '') : '';
@@ -4944,11 +5114,14 @@ export default function FluktuasiOIPage() {
                         // Whether to hide Reason column (all non-detail rows)
                         const hideReason = isCategory || isAccountSubtotal || isSectionTotal;
                         const isSpecial  = row.type === 'category' || row.type === 'subtotal';
-                        const gapColor  = (v: number) =>
-                          isSpecial ? '#fff' : v < 0 ? '#b91c1c' : v > 0 ? '#15803d' : '#374151';
+                        const gapColor = (v: number) => {
+                          if (isSpecial) return '#fff';
+                          if (v === 0) return '#374151';
+                          return getGapMovement(acctVal, v) === 'Kenaikan' ? '#15803d' : '#b91c1c';
+                        };
                         const rowHasData = hasData(row);
                         return (
-                          <tr key={ri} className="js-rekap-row">
+                          <tr key={globalRi} className="js-rekap-row">
                             {/* Account */}
                             <td className="px-3 py-1.5 whitespace-nowrap font-mono text-[10px]"
                               style={{ backgroundColor: s.bg, color: s.text, fontWeight: s.weight, border: `1px solid ${s.border}`, minWidth: '80px', position: 'sticky', left: 0, zIndex: 3 }}>
