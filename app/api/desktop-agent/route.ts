@@ -3,6 +3,9 @@ import { prisma } from '@/lib/prisma';
 import { AgentError, body, device, equalHash, fail, reply, secret, sha } from '@/lib/hpp/agent-server';
 import { AGENT_ERRORS, AGENT_LEASE_MS, leaseValid, validateAgentResult, validateScope } from '@/lib/hpp/agent-model';
 import {isAgentState} from '@/lib/hpp/agent-presence';
+import {canManageHpp} from '@/lib/hpp/access';
+import {readSapReview,writeSapReview} from '@/lib/hpp/agent-publish';
+import {autoSapDisposition} from '@/lib/hpp/agent-publish-policy';
 import type { Prisma } from '@prisma/client';
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
@@ -53,9 +56,11 @@ export async function POST(req:NextRequest){
     await tx.desktopAgentDevice.update({where:{id},data:{runtimeState:'RUNNING'}});
     const scope=validateScope(job.scope);
     // Missing rows are allowed only for explicitly empty cells in the pinned baseline
-    // of this exact period. No missing row with numbers may be converted to null.
+    // for the same period, or an empty target in the same year. Nonblank keys stay required.
     const baseline=await tx.hppPeriodVersion.findUnique({where:{id:job.baselineId},select:{fiscalYear:true,fiscalPeriod:true}});
-    const emptyRows=baseline?.fiscalYear===job.fiscalYear&&baseline?.fiscalPeriod===job.fiscalPeriod
+    const target=await tx.hppPeriodVersion.findFirst({where:{fiscalYear:job.fiscalYear,fiscalPeriod:job.fiscalPeriod,isCurrent:true},select:{id:true}});
+    const targetFilled=target?await tx.hppObservation.findFirst({where:{periodVersionId:target.id,OR:[{cogm:{not:null}},{deliveryQty:{not:null}}]},select:{id:true}}):null;
+    const emptyRows=baseline?.fiscalYear===job.fiscalYear&&(baseline?.fiscalPeriod===job.fiscalPeriod||!targetFilled)
      ? await tx.hppObservation.findMany({where:{periodVersionId:job.baselineId,cogm:null,deliveryQty:null},select:{materialCode:true,plant:true},take:1000})
      : [];
     const scopeKeys=new Set(scope.map(r=>JSON.stringify([r.code,r.plant])));
@@ -73,9 +78,9 @@ export async function POST(req:NextRequest){
    const job=await tx.hppSyncJob.findFirst({where:{id:jobId,deviceId:id}});
    if(!job||!job.leaseHash||!equalHash(job.leaseHash,sha(lease)))throw new AgentError('Invalid job/lease',409);
    // Retry after a lost response is safe for the same completed payload.
-   if(b.action==='complete'&&job.status==='REVIEW'){
+   if(b.action==='complete'&&['REVIEW','PUBLISHED','UNCHANGED'].includes(job.status)){
     let r;try{r=validateAgentResult(b.result,job.fiscalYear,job.fiscalPeriod,validateScope(job.scope));}catch{throw new AgentError('Invalid result',400);}
-    if(sha(JSON.stringify(r))===job.resultHash)return {status:'REVIEW',id:job.id};
+    if(sha(JSON.stringify(r))===job.resultHash)return {status:job.status,id:job.id,publishedId:job.publishedId};
    }
    if(!leaseValid(job.status,job.leaseUntil,new Date()))throw new AgentError('Job lease expired or closed',409);
    if(b.action==='defer'){
@@ -94,8 +99,18 @@ export async function POST(req:NextRequest){
    let result;try{result=validateAgentResult(b.result,job.fiscalYear,job.fiscalPeriod,validateScope(job.scope));}catch(e){throw new AgentError(e instanceof Error?e.message:'Invalid result',400);}
    const changed=await tx.hppSyncJob.updateMany({where:{id:job.id,status:'RUNNING',leaseHash:job.leaseHash},data:{status:'REVIEW',result:result as Prisma.InputJsonValue,resultHash:sha(JSON.stringify(result)),sourceMode:result.mode,completedAt:now,leaseUntil:null}});
    if(changed.count!==1)throw new AgentError('Job conflict',409);
+   if(process.env.HPP_AGENT_AUTO_FILL_ENABLED==='true'&&result.mode==='SAP_SCRIPT'){
+    const actor=await tx.user.findUnique({where:{id:job.requestedById},select:{id:true,isApproved:true,role:true}});
+    if(actor?.isApproved&&canManageHpp(actor.role)){
+     const candidate=await readSapReview(tx,job.id).catch(e=>{if(e instanceof AgentError&&e.status===413)return null;throw e;});
+     if(candidate&&autoSapDisposition(result.mode,true,true,candidate.disposition)){
+      const saved=await writeSapReview(tx,candidate,actor.id,'SAP: isi periode kosong atau hasil identik',true);
+      return {...saved,id:job.id};
+     }
+    }
+   }
    return {status:'REVIEW',id:job.id};
-  },{isolationLevel:'Serializable',timeout:15000});
+  },{isolationLevel:'Serializable',timeout:30000});
   return reply(result);
  }catch(e){return fail(e);}
 }

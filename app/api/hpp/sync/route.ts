@@ -3,33 +3,21 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/prisma';
 import { AgentError, body, fail, reply, secret, sha, user } from '@/lib/hpp/agent-server';
 import { canPublishSource, validateAgentResult, validatePeriod, validateScope } from '@/lib/hpp/agent-model';
-import { decimal, planPeriod } from '@/lib/hpp/import-model';
+import {readSapReview,writeSapReview} from '@/lib/hpp/agent-publish';
+import {explicitReplacement} from '@/lib/hpp/agent-publish-policy';
 import type { Prisma } from '@prisma/client';
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
 const deviceSelect={id:true,name:true,createdAt:true,lastSeenAt:true,runtimeState:true,revokedAt:true} as const;
 const jobSelect={id:true,fiscalYear:true,fiscalPeriod:true,baselineId:true,deviceId:true,status:true,sourceMode:true,createdAt:true,startedAt:true,completedAt:true,reviewedAt:true,reviewedById:true,publishedId:true,errorCode:true,leaseUntil:true,requestedById:true} as const;
-async function review(tx:Prisma.TransactionClient,id:string){
- const j=await tx.hppSyncJob.findUnique({where:{id}});
- if(!j||j.status!=='REVIEW'||!j.result||!j.resultHash)throw new AgentError('Job belum siap review',409);
- const r=validateAgentResult(j.result,j.fiscalYear,j.fiscalPeriod,validateScope(j.scope));
- if(sha(JSON.stringify(r))!==j.resultHash)throw new AgentError('Hash hasil tidak sesuai',409);
- const current=await tx.hppPeriodVersion.findFirst({where:{fiscalYear:j.fiscalYear,fiscalPeriod:j.fiscalPeriod,isCurrent:true},select:{id:true,revision:true}});
- const prev=current?await tx.hppObservation.findMany({where:{periodVersionId:current.id},take:1001}):[];
- if(prev.length>1000)throw new AgentError('Cakupan periode terlalu besar',413);
- const next=r.rows.map(x=>({materialCode:x.code,materialName:x.name,plant:x.plant,cogm:x.cogm,deliveryQty:x.deliveryQty}));
- const old=prev.map(x=>({materialCode:x.materialCode,materialName:x.materialName,plant:x.plant,cogm:decimal(x.cogm?.toFixed()??null),deliveryQty:decimal(x.deliveryQty?.toFixed()??null),currency:x.currency,quantityUnit:x.quantityUnit,priceUnit:x.priceUnit?.toFixed()??null}));
- const plan=planPeriod(j.fiscalPeriod,next,old,current?.id??null,current?.revision??null);
- return {j,r,next,plan};
-}
 export async function GET(req:NextRequest){
  if(process.env.NEXT_PUBLIC_HPP_AGENT_ENABLED!=='true')return reply({error:'SAP Sync belum diaktifkan'},404);
  try{
   const u=await user(req);
   const id=req.nextUrl.searchParams.get('jobId');
-  if(id){const x=await prisma.$transaction(tx=>review(tx,id),{isolationLevel:'RepeatableRead'});return reply({id,hash:x.j.resultHash,mode:x.r.mode,plan:x.plan,rows:x.r.rows});}
+  if(id){const x=await prisma.$transaction(tx=>readSapReview(tx,id),{isolationLevel:'RepeatableRead'});return reply({id,hash:x.j.resultHash,mode:x.r.mode,year:x.r.year,plan:x.plan,disposition:x.disposition,previous:x.previous,rows:x.r.rows});}
   const [devices,jobs]=await Promise.all([prisma.desktopAgentDevice.findMany({select:deviceSelect,orderBy:{createdAt:'desc'},take:100}),prisma.hppSyncJob.findMany({select:jobSelect,orderBy:{createdAt:'desc'},take:100})]);
-  return reply({devices,jobs,isAdmin:u.role==='ADMIN_SYSTEM',sapPublishEnabled:process.env.HPP_AGENT_SAP_PUBLISH_ENABLED==='true'});
+  return reply({devices,jobs,isAdmin:u.role==='ADMIN_SYSTEM',sapPublishEnabled:process.env.HPP_AGENT_SAP_PUBLISH_ENABLED==='true',autoFillEnabled:process.env.HPP_AGENT_AUTO_FILL_ENABLED==='true'});
  }catch(e){return fail(e);}
 }
 export async function POST(req:NextRequest){
@@ -81,27 +69,15 @@ export async function POST(req:NextRequest){
   const result=await prisma.$transaction(async tx=>{
    const approved=await tx.user.findUnique({where:{id:u.id},select:{role:true,isApproved:true}});
    if(!approved?.isApproved||approved.role!==u.role)throw new AgentError('Forbidden',403);
-   const {j,r,next,plan}=await review(tx,id);
+   const candidate=await readSapReview(tx,id);
+   const {j,r,plan,disposition}=candidate;
    if(!canPublishSource(r.mode))throw new AgentError('Data sintetis tidak boleh dipublikasikan',403);
    if(b.confirm!==true||b.hash!==j.resultHash||b.currentId!==plan.currentId)throw new AgentError('Preview berubah; review ulang',409);
-   if(plan.action==='blocked'||plan.action==='empty')throw new AgentError('Publikasi diblokir karena cakupan/metadata',409);
+   if(disposition==='hold')throw new AgentError('Publikasi diblokir karena cakupan/metadata',409);
+   if(!explicitReplacement(disposition,b.confirmReplace))throw new AgentError('Konfirmasi penggantian data wajib',400);
    const reason=typeof b.reason==='string'?b.reason.trim():'';
    if(reason.length<5||reason.length>1000)throw new AgentError('Catatan review 5–1000 karakter wajib',400);
-   let publishedId=plan.currentId,status='UNCHANGED';
-   if(plan.action!=='unchanged'){
-    const max=await tx.hppPeriodVersion.aggregate({where:{fiscalYear:j.fiscalYear,fiscalPeriod:j.fiscalPeriod},_max:{revision:true}});
-    const version=await tx.hppPeriodVersion.create({data:{fiscalYear:j.fiscalYear,fiscalPeriod:j.fiscalPeriod,revision:(max._max.revision??0)+1,sourceType:'SAP_AGENT',sourceName:'SAP job '+j.id,sourceSha256:j.resultHash,createdById:u.id,correctionNote:reason,isCurrent:false}});
-    await tx.hppObservation.createMany({data:next.map(x=>({...x,periodVersionId:version.id}))});
-    if(plan.currentId!==null){
-     const old=await tx.hppPeriodVersion.updateMany({where:{id:plan.currentId,isCurrent:true},data:{isCurrent:false}});
-     if(old.count!==1)throw new AgentError('Versi berubah',409);
-    }
-    await tx.hppPeriodVersion.update({where:{id:version.id},data:{isCurrent:true,publishedAt:new Date()}});
-    publishedId=version.id;status='PUBLISHED';
-   }
-   const done=await tx.hppSyncJob.updateMany({where:{id,status:'REVIEW',resultHash:j.resultHash},data:{status,publishedId,reviewedAt:new Date(),reviewedById:u.id,leaseHash:null,leaseUntil:null}});
-   if(done.count!==1)throw new AgentError('Job berubah',409);
-   return {status,publishedId};
+   return writeSapReview(tx,candidate,u.id,reason,false);
   },{isolationLevel:'Serializable',timeout:30000});
   return reply(result);
  }catch(e){return fail(e);}
