@@ -59,3 +59,10 @@ See scripts/desktop-agent/README.md. Generic device registration and a versioned
 Desktop Agent pilot is disabled by default. `NEXT_PUBLIC_HPP_AGENT_ENABLED=true` is an explicit deployment-time feature flag (not a secret); enable only after phase 5 database migration and isolated pilot approval. Machine and sync endpoints independently reject calls when disabled; the menu link is hidden and direct SAP Sync page navigation redirects. Excel import and historical dashboard are independent. SAP publication remains separately gated by `HPP_AGENT_SAP_PUBLISH_ENABLED=true`. Do not apply phase 5 migration for the upload-only release.
 
 Validated SAP results can auto-fill an empty or entirely null target when HPP_AGENT_AUTO_FILL_ENABLED=true and the original requester still manages HPP. Zero counts as data. A changed non-empty target remains Review and requires HPP_AGENT_SAP_PUBLISH_ENABLED=true, a checked review acknowledgement, explicit replacement confirmation, matching job hash/current version, and a correction note. The old revision is retained. Identical content writes no revision; incomplete payloads, synthetic results, clears and protected metadata never auto-publish.
+
+
+### Antrean hasil SAP
+- Periode kosong dengan hasil valid langsung diisi bila pengisian otomatis aktif. Hasil identik tampil Complete tanpa membuat revisi.
+- Review hanya untuk hasil SAP berbeda pada periode yang sudah terisi. Ganti data periode membutuhkan catatan dan konfirmasi; revisi lama tidak dihapus.
+- Pertahankan data lama mencatat keputusan review tanpa mengubah dashboard. Batal pada dialog tidak menutup review.
+- Setelah keputusan atau finalisasi otomatis, Catatan mencatat hasil dan tidak ada tombol aksi di baris tersebut.

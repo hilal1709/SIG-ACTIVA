@@ -6,6 +6,7 @@ import {isAgentState} from '@/lib/hpp/agent-presence';
 import {canManageHpp} from '@/lib/hpp/access';
 import {readSapReview,writeSapReview} from '@/lib/hpp/agent-publish';
 import {autoSapDisposition} from '@/lib/hpp/agent-publish-policy';
+import {AUTO_FILL_NOTE} from '@/lib/hpp/agent-history';
 import type { Prisma } from '@prisma/client';
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
@@ -104,7 +105,7 @@ export async function POST(req:NextRequest){
     if(actor?.isApproved&&canManageHpp(actor.role)){
      const candidate=await readSapReview(tx,job.id).catch(e=>{if(e instanceof AgentError&&e.status===413)return null;throw e;});
      if(candidate&&autoSapDisposition(result.mode,true,true,candidate.disposition)){
-      const saved=await writeSapReview(tx,candidate,actor.id,'SAP: isi periode kosong atau hasil identik',true);
+      const saved=await writeSapReview(tx,candidate,actor.id,AUTO_FILL_NOTE,true);
       return {...saved,id:job.id};
      }
     }

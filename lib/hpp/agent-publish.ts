@@ -3,10 +3,13 @@ import { AgentError,sha } from './agent-server';
 import { validateAgentResult,validateScope } from './agent-model';
 import { decimal,planPeriod } from './import-model';
 import { sapDisposition } from './agent-publish-policy';
+import { REPLACEMENT_DECLINED } from './agent-history';
 export async function readSapReview(tx:Prisma.TransactionClient,id:string){
  const j=await tx.hppSyncJob.findUnique({where:{id}});
  if(!j||j.status!=='REVIEW'||!j.result||!j.resultHash)throw new AgentError('Job belum siap review',409);
- const r=validateAgentResult(j.result,j.fiscalYear,j.fiscalPeriod,validateScope(j.scope));
+ let r:ReturnType<typeof validateAgentResult>;
+ try{r=validateAgentResult(j.result,j.fiscalYear,j.fiscalPeriod,validateScope(j.scope));}
+ catch{throw new AgentError('Hasil job tidak lolos validasi',409);}
  if(sha(JSON.stringify(r))!==j.resultHash)throw new AgentError('Hash hasil tidak sesuai',409);
  const current=await tx.hppPeriodVersion.findFirst({where:{fiscalYear:j.fiscalYear,fiscalPeriod:j.fiscalPeriod,isCurrent:true},select:{id:true,revision:true}});
  const prev=current?await tx.hppObservation.findMany({where:{periodVersionId:current.id},take:1001}):[];
@@ -35,4 +38,13 @@ export async function writeSapReview(tx:Prisma.TransactionClient,x:Awaited<Retur
  const done=await tx.hppSyncJob.updateMany({where:{id:j.id,status:'REVIEW',resultHash:j.resultHash},data:{status,publishedId,reviewedAt:new Date(),reviewedById:actorId,leaseUntil:null,...(auto?{}:{leaseHash:null})}});
  if(done.count!==1)throw new AgentError('Job berubah; review ulang',409);
  return {status,publishedId};
+}
+
+
+export async function keepCurrentSapReview(tx:Prisma.TransactionClient,x:Awaited<ReturnType<typeof readSapReview>>,actorId:number){
+ const {j,r,plan,disposition}=x;
+ if(r.mode!=='SAP_SCRIPT'||disposition!=='replace'||plan.currentId===null)throw new AgentError('Data periode berubah; muat ulang antrean',409);
+ const done=await tx.hppSyncJob.updateMany({where:{id:j.id,status:'REVIEW',resultHash:j.resultHash},data:{status:'UNCHANGED',publishedId:plan.currentId,errorCode:REPLACEMENT_DECLINED,reviewedAt:new Date(),reviewedById:actorId,leaseUntil:null}});
+ if(done.count!==1)throw new AgentError('Job berubah; review ulang',409);
+ return {status:'UNCHANGED',publishedId:plan.currentId};
 }
