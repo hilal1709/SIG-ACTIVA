@@ -51,7 +51,16 @@ export async function POST(req:NextRequest){
     const updated=await tx.hppSyncJob.updateMany({where:{id:job.id,status:'QUEUED'},data:{status:'RUNNING',startedAt:now,leaseHash:sha(lease),leaseUntil:until}});
     if(updated.count!==1)throw new AgentError('Job conflict',409);
     await tx.desktopAgentDevice.update({where:{id},data:{runtimeState:'RUNNING'}});
-    return {job:{id:job.id,kind:'HPP_EXTRACT',parameters:{year:job.fiscalYear,period:job.fiscalPeriod,scope:validateScope(job.scope)},lease,leaseUntil:until.toISOString()}};
+    const scope=validateScope(job.scope);
+    // Missing rows are allowed only for explicitly empty cells in the pinned baseline
+    // of this exact period. No missing row with numbers may be converted to null.
+    const baseline=await tx.hppPeriodVersion.findUnique({where:{id:job.baselineId},select:{fiscalYear:true,fiscalPeriod:true}});
+    const emptyRows=baseline?.fiscalYear===job.fiscalYear&&baseline?.fiscalPeriod===job.fiscalPeriod
+     ? await tx.hppObservation.findMany({where:{periodVersionId:job.baselineId,cogm:null,deliveryQty:null},select:{materialCode:true,plant:true},take:1000})
+     : [];
+    const scopeKeys=new Set(scope.map(r=>JSON.stringify([r.code,r.plant])));
+    const optionalEmptyScope=emptyRows.map(r=>({code:r.materialCode,plant:r.plant})).filter(r=>scopeKeys.has(JSON.stringify([r.code,r.plant])));
+    return {job:{id:job.id,kind:'HPP_EXTRACT',parameters:{year:job.fiscalYear,period:job.fiscalPeriod,scope,optionalEmptyScope},lease,leaseUntil:until.toISOString()}};
    },{isolationLevel:'Serializable'});
    return reply(result);
   }

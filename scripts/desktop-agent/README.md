@@ -10,3 +10,5 @@
 For the HPP bridge, use HppExistingScript.ps1 as the LocalAdapter and set the reviewed legacy extractor path in an uncommitted hpp-engine.local.json next to it (see hpp-engine.example.json). Keep a pinned approved copy of the HPP engine and its required dependencies; the adapter checks exact scope, price calculation and period before returning results.
 
 The optional Windows tray control panel reads device-scoped queue metadata via listJobs (no extraction, credentials or result contents in responses). It can cooperatively pause the local worker or shut down the worker and tray. Install with the exact approved PowerShell 7 binary path in an untracked pwsh-path.txt and locally paired DPAPI token. The tray panel opens the configured Production SAP Sync page; do not reuse that pairing token on a different deployment.
+
+For exact-period reruns only, poll includes optionalEmptyScope keys from the pinned published version if both COGM and quantity are null. A key absent from complete SAP output may be represented as null/null only when explicitly listed; unmatched required keys, extras and bad numeric values stop the adapter.
